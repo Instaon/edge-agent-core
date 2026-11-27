@@ -17,7 +17,7 @@ pub mod plugin;
 pub use budget::{BudgetExceeded, CompactionRequest, ContextCompactor, Summarizer};
 pub use config::Config;
 pub use event::Event;
-pub use inference::{ImagePart, InferenceBackend, UserInput};
+pub use inference::{ImagePart, InferenceBackend, ModelOutput, ToolCall, ToolDef, UserInput};
 pub use kernel::{Kernel, KernelBuilder, TaskOutcome};
 pub use plugin::abi::{PluginInput, PluginOutput};
 pub use plugin::manifest::{Concurrency, SideEffects};

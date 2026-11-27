@@ -23,6 +23,12 @@ pub struct Manifest {
     /// means "black box": the kernel runs the strategy strictly serially.
     #[serde(default, skip_serializing_if = "Concurrency::is_default")]
     pub concurrency: Concurrency,
+    /// Optional human-readable description for tool plugins (used in OpenAI FC schema).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional JSON Schema parameters object for tool plugins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<serde_json::Value>,
     /// Hex ed25519 signature. Absent only in dev_allow_unsigned mode.
     #[serde(default)]
     pub signature: Option<String>,
@@ -208,6 +214,8 @@ mod tests {
                 capabilities: vec!["device:relay0".into()],
             },
             concurrency: Concurrency::default(),
+            description: None,
+            parameters: None,
             signature: None,
         };
         let sig = key.sign(&m.signing_payload(wasm));
@@ -233,6 +241,8 @@ mod tests {
             hooks: vec![],
             permissions: Permissions::default(),
             concurrency: Concurrency::default(),
+            description: None,
+            parameters: None,
             signature: None,
         };
         let sig = key.sign(&m.signing_payload(wasm_original));
@@ -271,6 +281,8 @@ mod tests {
                 capabilities: vec!["b_cap".into(), "a_cap".into()],
             },
             concurrency: Concurrency::default(),
+            description: None,
+            parameters: None,
             signature: None,
         };
         let m2 = Manifest {
@@ -283,6 +295,8 @@ mod tests {
                 capabilities: vec!["a_cap".into(), "b_cap".into()],
             },
             concurrency: Concurrency::default(),
+            description: None,
+            parameters: None,
             signature: None,
         };
         // Payload must be identical regardless of original vec order
@@ -300,6 +314,8 @@ mod tests {
                 capabilities: caps.iter().map(|c| c.to_string()).collect(),
             },
             concurrency,
+            description: None,
+            parameters: None,
             signature: None,
         }
     }

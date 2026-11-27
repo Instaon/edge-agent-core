@@ -33,6 +33,7 @@ pub struct Context {
     label: String,
     revision: u64,
     entries: VecDeque<ContextEntry>,
+    recovered_history: Option<(String, Vec<ContextEntry>)>,
     max_bytes: usize,
     compact_threshold_bytes: usize,
     cur_bytes: usize,
@@ -45,6 +46,7 @@ impl Context {
             label: "anonymous".into(),
             revision: 0,
             entries: VecDeque::new(),
+            recovered_history: None,
             max_bytes,
             compact_threshold_bytes: max_bytes.saturating_mul(compact_threshold_percent as usize)
                 / 100,
@@ -66,6 +68,9 @@ impl Context {
         self.allowed = allowed.to_vec();
         if discard_hidden {
             self.entries.retain(|e| allowed.contains(&e.label));
+            if self.recovered_history().is_none() {
+                self.recovered_history = None;
+            }
         }
         self.cur_bytes = self
             .entries
@@ -139,6 +144,27 @@ impl Context {
     /// Owned copy of the history, oldest first.
     pub fn snapshot(&self) -> Vec<ContextEntry> {
         self.entries().cloned().collect()
+    }
+
+    /// Start with an empty visible history and retain the discarded messages
+    /// until the next overflow or until the host switches conversation scope.
+    pub(crate) fn restart_after_overflow(&mut self) -> bool {
+        let discarded = self.snapshot();
+        if discarded.is_empty() {
+            return false;
+        }
+        self.replace_entries(Vec::new());
+        self.revision = self.revision.wrapping_add(1);
+        self.recovered_history = Some((self.label.clone(), discarded));
+        true
+    }
+
+    pub(crate) fn recovered_history(&self) -> Option<&[ContextEntry]> {
+        let (label, entries) = self.recovered_history.as_ref()?;
+        (label == &self.label
+            && self.allowed.contains(label)
+            && entries.iter().all(|entry| self.allowed.contains(&entry.label)))
+        .then_some(entries.as_slice())
     }
 
     /// Replace the whole history with a validated compaction result. The

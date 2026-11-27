@@ -37,7 +37,7 @@
 
 **理念**：内存预算与完整模型请求预算是硬约束，不是建议。
 
-`Context` 是一个有硬字节上限的双端队列，默认 8KB。达到 `context_compact_threshold_percent`（默认 75%，即 6KB）后，宿主可在闲时取出 `Kernel::context_compaction_candidate`，在后台摘要早期条目（包括已有摘要），再通过 `Kernel::apply_context_summary` 用一条 system 摘要替换；最近两条保持原文。内核校验候选前缀仍未变化、摘要字节数、节省量和水位，失败时原文不变。实时路径仍只做预算检查：突发超限从队首丢最旧条目，单条超大条目截断。
+`Context` 是一个有硬字节上限的双端队列，默认 8KB。达到 `context_compact_threshold_percent`（默认 75%）后，宿主可取出 `Kernel::context_compaction_candidate`，在后台摘要早期条目（包括已有摘要），再通过 `Kernel::apply_context_summary` 用一条 system 摘要替换；最近两条保持原文。内核校验候选前缀仍未变化、摘要字节数、节省量和水位，失败时原文不变。实时路径仍只做预算检查：突发超限从队首丢最旧条目，单条超大条目截断。
 
 除历史队列上限外，每次发起模型请求前，内核都会按 `request_max_bytes`（含 `response_reserve_bytes` 输出预留、system prompt、本轮输入与图片开销）统一检查**完整请求预算**：
 
