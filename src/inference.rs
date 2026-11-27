@@ -10,6 +10,95 @@
 use crate::context::ContextEntry;
 use anyhow::Context as _;
 use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+
+/// OpenAI-compatible function tool specification advertised to the model.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolDef {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// JSON Schema object describing the tool arguments.
+    #[serde(default = "default_tool_parameters")]
+    pub parameters: serde_json::Value,
+}
+
+fn default_tool_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {}
+    })
+}
+
+impl ToolDef {
+    pub fn minimal(name: impl Into<String>) -> Self {
+        let name = name.into();
+        Self {
+            description: format!("Invoke the {name} tool."),
+            name,
+            parameters: default_tool_parameters(),
+        }
+    }
+
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            parameters,
+        }
+    }
+
+    /// Render as a standard OpenAI `tools[]` entry.
+    pub fn to_openai_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            }
+        })
+    }
+}
+
+/// One parsed native function call from the model.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub arguments: serde_json::Value,
+}
+
+/// Result of a single model inference step.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModelOutput {
+    /// Native OpenAI function calling tool call(s). The kernel executes the
+    /// first call to preserve the one-tool-per-step invariant.
+    ToolCalls(Vec<ToolCall>),
+    /// Direct natural-language reply from a native function-calling model.
+    Reply(String),
+    /// Raw text command (`{"reply":...}` or `{"tool":...,"args":...}`) checked
+    /// strictly by the kernel's JSON command parser.
+    Text(String),
+}
+
+/// The model rejected the request because it exceeds its context window.
+#[derive(Debug)]
+pub struct ContextWindowExceeded(pub String);
+
+impl std::fmt::Display for ContextWindowExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ContextWindowExceeded {}
 
 /// One image attached to a user turn: raw bytes + mime type. How it reaches
 /// the model is the backend's business (data URL, temp file, tensor...).
@@ -37,12 +126,29 @@ impl UserInput {
 }
 
 pub trait InferenceBackend: Send {
+    /// Whether this turn may open a new session after a context-window error.
+    fn supports_context_recovery(&self, _input: &UserInput) -> bool {
+        false
+    }
+
     fn generate(
         &mut self,
         system: &str,
         context: &[ContextEntry],
         input: &UserInput,
     ) -> anyhow::Result<String>;
+
+    /// Native OpenAI function-calling entry point.
+    /// Defaults to `generate` for backwards compatibility with legacy backends.
+    fn generate_with_tools(
+        &mut self,
+        system: &str,
+        context: &[ContextEntry],
+        input: &UserInput,
+        _tools: &[ToolDef],
+    ) -> anyhow::Result<ModelOutput> {
+        self.generate(system, context, input).map(ModelOutput::Text)
+    }
 }
 
 /// Deterministic backend for running the kernel with no model installed:
@@ -102,6 +208,94 @@ pub fn build_openai_messages(
     messages
 }
 
+/// Build a standard OpenAI chat-completions request body.
+/// Only attaches `tools` when non-empty so plain chat / summary requests stay unchanged.
+pub fn build_openai_request(
+    model: &str,
+    messages: &[serde_json::Value],
+    temperature: f32,
+    tools: &[ToolDef],
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+    });
+    if !tools.is_empty() {
+        let tool_defs: Vec<serde_json::Value> = tools.iter().map(ToolDef::to_openai_json).collect();
+        body["tools"] = serde_json::Value::Array(tool_defs);
+    }
+    body
+}
+
+/// Parse a standard OpenAI chat-completions JSON response into `ModelOutput`.
+/// Prefers native `choices[0].message.tool_calls` when present and non-empty;
+/// falls back to `choices[0].message.content`.
+pub fn parse_openai_response(resp: &serde_json::Value) -> anyhow::Result<ModelOutput> {
+    let message = &resp["choices"][0]["message"];
+    if let Some(calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
+        if !calls.is_empty() {
+            let mut parsed = Vec::with_capacity(calls.len());
+            for call in calls {
+                let id = call.get("id").and_then(|v| v.as_str()).map(str::to_string);
+                let func = call
+                    .get("function")
+                    .context("tool_call missing function field")?;
+                let name = func
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("tool_call missing function.name")?
+                    .to_string();
+                let arguments = match func.get("arguments") {
+                    None | Some(serde_json::Value::Null) => serde_json::json!({}),
+                    Some(serde_json::Value::String(s)) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            serde_json::json!({})
+                        } else {
+                            serde_json::from_str::<serde_json::Value>(trimmed)
+                                .with_context(|| format!("invalid JSON in tool_call '{name}' arguments"))?
+                        }
+                    }
+                    Some(other) => other.clone(),
+                };
+                parsed.push(ToolCall {
+                    id,
+                    name,
+                    arguments,
+                });
+            }
+            return Ok(ModelOutput::ToolCalls(parsed));
+        }
+    }
+
+    let content = extract_message_content(message)
+        .context("inference response missing choices[0].message.content and tool_calls")?;
+    let trimmed = content.trim();
+    if trimmed.starts_with('{') || trimmed.starts_with("```") {
+        // Keep legacy JSON protocol / broken JSON going through kernel validation.
+        Ok(ModelOutput::Text(content))
+    } else {
+        Ok(ModelOutput::Reply(content))
+    }
+}
+
+fn extract_message_content(message: &serde_json::Value) -> Option<String> {
+    let content = message.get("content")?;
+    if let Some(s) = content.as_str() {
+        return Some(s.to_string());
+    }
+    let arr = content.as_array()?;
+    let joined: String = arr
+        .iter()
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    Some(joined)
+}
+
 impl InferenceBackend for OpenAiBackend {
     fn generate(
         &mut self,
@@ -110,23 +304,40 @@ impl InferenceBackend for OpenAiBackend {
         input: &UserInput,
     ) -> anyhow::Result<String> {
         let messages = build_openai_messages(system, context, input);
+        let body = build_openai_request(&self.model, &messages, 0.2, &[]);
         let mut req = ureq::post(&self.url).timeout(std::time::Duration::from_secs(120));
         if let Some(key) = &self.api_key {
             req = req.set("Authorization", &format!("Bearer {key}"));
         }
         let resp: serde_json::Value = req
-            .send_json(serde_json::json!({
-                "model": self.model,
-                "messages": messages,
-                "temperature": 0.2,
-            }))
+            .send_json(body)
             .context("inference request failed")?
             .into_json()
             .context("inference response is not JSON")?;
-        let content = resp["choices"][0]["message"]["content"]
-            .as_str()
+        let content = extract_message_content(&resp["choices"][0]["message"])
             .context("inference response missing choices[0].message.content")?;
-        Ok(content.to_string())
+        Ok(content)
+    }
+
+    fn generate_with_tools(
+        &mut self,
+        system: &str,
+        context: &[ContextEntry],
+        input: &UserInput,
+        tools: &[ToolDef],
+    ) -> anyhow::Result<ModelOutput> {
+        let messages = build_openai_messages(system, context, input);
+        let body = build_openai_request(&self.model, &messages, 0.2, tools);
+        let mut req = ureq::post(&self.url).timeout(std::time::Duration::from_secs(120));
+        if let Some(key) = &self.api_key {
+            req = req.set("Authorization", &format!("Bearer {key}"));
+        }
+        let resp: serde_json::Value = req
+            .send_json(body)
+            .context("inference request failed")?
+            .into_json()
+            .context("inference response is not JSON")?;
+        parse_openai_response(&resp)
     }
 }
 
@@ -263,6 +474,7 @@ mod tests {
     #[test]
     fn openai_messages_text_only_stays_string() {
         let ctx = vec![ContextEntry {
+            label: "anonymous".into(),
             role: "user".into(),
             content: "earlier".into(),
         }];
@@ -386,5 +598,87 @@ mod tests {
         let path = img_line.trim_start_matches("--image_path=");
         assert!(!std::path::Path::new(path).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openai_request_attaches_tools_only_when_non_empty() {
+        let msgs = build_openai_messages("sys", &[], &UserInput::text("hi"));
+        let plain = build_openai_request("m", &msgs, 0.2, &[]);
+        assert!(plain.get("tools").is_none());
+
+        let tool = ToolDef::new(
+            "remember_knowledge",
+            "Save a long-term user preference.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "predicate": {"type": "string"},
+                    "value": {}
+                },
+                "required": ["predicate", "value"]
+            }),
+        );
+        let with_tools = build_openai_request("m", &msgs, 0.2, &[tool]);
+        let tools = with_tools["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(tools[0]["function"]["name"], "remember_knowledge");
+        assert_eq!(
+            tools[0]["function"]["parameters"]["required"],
+            serde_json::json!(["predicate", "value"])
+        );
+    }
+
+    #[test]
+    fn parse_openai_response_handles_native_tool_calls_plain_reply_and_legacy_json() {
+        let fc_resp = serde_json::json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "set_desired",
+                            "arguments": "{\"entity\":\"device.lamp_1\",\"field\":\"power\",\"value\":true}"
+                        }
+                    }]
+                }
+            }]
+        });
+        match parse_openai_response(&fc_resp).unwrap() {
+            ModelOutput::ToolCalls(calls) => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].id.as_deref(), Some("call_1"));
+                assert_eq!(calls[0].name, "set_desired");
+                assert_eq!(calls[0].arguments["entity"], "device.lamp_1");
+                assert_eq!(calls[0].arguments["value"], true);
+            }
+            other => panic!("expected ToolCalls, got {other:?}"),
+        }
+
+        let plain_resp = serde_json::json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "好的，已经记下了。"}
+            }]
+        });
+        assert_eq!(
+            parse_openai_response(&plain_resp).unwrap(),
+            ModelOutput::Reply("好的，已经记下了。".into())
+        );
+
+        let legacy_resp = serde_json::json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "{\"reply\":\"你好\"}"}
+            }]
+        });
+        assert_eq!(
+            parse_openai_response(&legacy_resp).unwrap(),
+            ModelOutput::Text("{\"reply\":\"你好\"}".into())
+        );
     }
 }

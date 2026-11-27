@@ -11,7 +11,8 @@
 //! collision the native registration wins: in-tree code beats disk artifacts.
 
 use super::abi::{PluginInput, PluginOutput};
-use super::manifest::PluginKind;
+use super::manifest::{Concurrency, PluginKind};
+use crate::inference::ToolDef;
 use std::collections::HashMap;
 
 /// Implement this (or just use a closure — any
@@ -36,6 +37,11 @@ struct Entry {
     /// `device:*` resources locked for the duration of a tool invocation —
     /// same arbitration as wasm tools declare via their manifest.
     devices: Vec<String>,
+    /// OpenAI-compatible function schema for tools.
+    tool_spec: Option<ToolDef>,
+    /// Strategy concurrency contract. Native code is trusted, so the kernel
+    /// schedules on the declaration without sandbox enforcement.
+    concurrency: Concurrency,
     plugin: Box<dyn NativePlugin>,
 }
 
@@ -51,12 +57,24 @@ impl NativeRegistry {
         devices: &[&str],
         plugin: impl NativePlugin + 'static,
     ) {
+        self.register_tool_with_spec(ToolDef::minimal(name), devices, plugin);
+    }
+
+    pub fn register_tool_with_spec(
+        &mut self,
+        spec: ToolDef,
+        devices: &[&str],
+        plugin: impl NativePlugin + 'static,
+    ) {
+        let name = spec.name.clone();
         self.entries.insert(
-            name.to_string(),
+            name,
             Entry {
                 kind: PluginKind::Tool,
                 hooks: vec![],
                 devices: devices.iter().map(|d| d.to_string()).collect(),
+                tool_spec: Some(spec),
+                concurrency: Concurrency::default(),
                 plugin: Box::new(plugin),
             },
         );
@@ -69,9 +87,52 @@ impl NativeRegistry {
                 kind: PluginKind::Strategy,
                 hooks: vec![],
                 devices: vec![],
+                tool_spec: None,
+                concurrency: Concurrency::default(),
                 plugin: Box::new(plugin),
             },
         );
+    }
+
+    /// Register a strategy with an explicit concurrency contract. The
+    /// declaration is validated the same way as a wasm manifest's.
+    pub fn register_strategy_with(
+        &mut self,
+        name: &str,
+        concurrency: Concurrency,
+        plugin: impl NativePlugin + 'static,
+    ) -> anyhow::Result<()> {
+        concurrency.validate(&[])?;
+        self.entries.insert(
+            name.to_string(),
+            Entry {
+                kind: PluginKind::Strategy,
+                hooks: vec![],
+                devices: vec![],
+                tool_spec: None,
+                concurrency,
+                plugin: Box::new(plugin),
+            },
+        );
+        Ok(())
+    }
+
+    /// Concurrency contract of a native strategy.
+    pub fn strategy_concurrency(&self, name: &str) -> Option<&Concurrency> {
+        self.entries
+            .get(name)
+            .filter(|e| e.kind == PluginKind::Strategy)
+            .map(|e| &e.concurrency)
+    }
+
+    /// Disjoint mutable handles to several plugins at once, so a parallel
+    /// batch can run them on separate threads.
+    pub fn plugins_mut(&mut self, names: &[String]) -> HashMap<String, &mut dyn NativePlugin> {
+        self.entries
+            .iter_mut()
+            .filter(|(n, _)| names.contains(n))
+            .map(|(n, e)| (n.clone(), e.plugin.as_mut() as &mut dyn NativePlugin))
+            .collect()
     }
 
     pub fn register_hook(
@@ -86,6 +147,8 @@ impl NativeRegistry {
                 kind: PluginKind::Hook,
                 hooks: points.iter().map(|p| p.to_string()).collect(),
                 devices: vec![],
+                tool_spec: None,
+                concurrency: Concurrency::default(),
                 plugin: Box::new(plugin),
             },
         );
@@ -112,6 +175,17 @@ impl NativeRegistry {
             .collect();
         names.sort();
         names
+    }
+
+    pub fn tool_specs(&self) -> Vec<ToolDef> {
+        let mut specs: Vec<ToolDef> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.kind == PluginKind::Tool)
+            .map(|(n, e)| e.tool_spec.clone().unwrap_or_else(|| ToolDef::minimal(n)))
+            .collect();
+        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        specs
     }
 
     /// Native strategies in deterministic (lexicographic) order.

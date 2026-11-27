@@ -142,6 +142,26 @@ impl Registry {
         names
     }
 
+    pub fn tool_specs(&self) -> Vec<crate::inference::ToolDef> {
+        let mut specs: Vec<crate::inference::ToolDef> = self
+            .plugins
+            .values()
+            .filter(|p| p.manifest.kind == PluginKind::Tool)
+            .map(|p| {
+                let mut def = crate::inference::ToolDef::minimal(&p.manifest.name);
+                if let Some(desc) = &p.manifest.description {
+                    def.description = desc.clone();
+                }
+                if let Some(params) = &p.manifest.parameters {
+                    def.parameters = params.clone();
+                }
+                def
+            })
+            .collect();
+        specs.sort_by(|a, b| a.name.cmp(&b.name));
+        specs
+    }
+
     pub fn tool(&self, name: &str) -> Option<&LoadedPlugin> {
         self.plugins
             .get(name)
@@ -239,6 +259,7 @@ fn load_version(
         manifest.version,
         expected_version
     );
+    manifest.validate()?;
 
     // 零信任验签: mandatory unless explicitly in dev mode.
     match (opts.pubkey, opts.allow_unsigned) {
